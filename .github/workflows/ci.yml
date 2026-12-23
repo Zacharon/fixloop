@@ -23,12 +23,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        faults: [n l, k, b]
+        faults: [--kinds n l, --kinds k, --kinds b, h1 h2 h4 h5 h8, h9 h10 h12 h13 h15, h3 h6 h7 h11 h14]
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
       - name: Start the lab
         run: ./lab/cloudlab up
-      - run: python3 -B lab/tests/selftest.py --kinds ${{ matrix.faults }}
+      - run: python3 -B lab/tests/selftest.py ${{ matrix.faults }}
       - if: failure()
         run: kubectl --context cloudlab -n lab describe pods

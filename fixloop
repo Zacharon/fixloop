@@ -14,6 +14,8 @@ Testing the agent in the practice lab:
   fixloop eval [ID ...]        break the lab, let the agent fix it, let the lab judge
         --no-guide             the same without the guide, to see if the guide helps
         --blind                use the faults another model wrote
+        --hard                 cases where the quick fix does damage, or where the right answer is to leave it alone
+        --runs=N --model=NAME  repeat each hard case, or try another model
   fixloop author [N]           let another model write N new faults (kept only if they really break and can be fixed)
 """
 import difflib
@@ -27,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -51,6 +54,7 @@ def workspace():
 ROOT = workspace()
 STATE = Path(os.environ.get("FIXLOOP_STATE", Path.home() / ".local/state/fixloop"))
 NOTIFY = CONFIG / "notify.json"
+PURSE = threading.Lock()
 RUNNABLE = ("check", "parked", "fixes", "try", "evidence", "risk", "needs", "every", "settle", "timeout", "quiet")
 STAGES = ("01_detect", "02_diagnose", "03_fix", "04_verify", "05_report")
 
@@ -191,14 +195,15 @@ def ask_agent(prompt, schema, tools=(), lim=None, purse="agent.json"):
     lim = lim or limits()["agent"]
     if not lim["enabled"]:
         return None, "agent is off in _shared/limits.yaml", 0
-    day = time.strftime("%Y-%m-%d")
-    used = load(purse, {})
-    if used.get("day") != day:
-        used = {"day": day, "calls": 0, "usd": 0.0}
-    if used["calls"] >= lim["calls_per_day"]:
-        return None, "daily agent limit reached", 0
-    used["calls"] += 1
-    save(purse, used)
+    with PURSE:
+        day = time.strftime("%Y-%m-%d")
+        used = load(purse, {})
+        if used.get("day") != day:
+            used = {"day": day, "calls": 0, "usd": 0.0}
+        if used["calls"] >= lim["calls_per_day"]:
+            return None, "daily agent limit reached", 0
+        used["calls"] += 1
+        save(purse, used)
     cmd = ["claude", "-p", "--model", lim["model"], "--output-format", "json", "--json-schema", json.dumps(schema),
            "--max-budget-usd", str(lim["usd_per_call"]), "--no-session-persistence", "--strict-mcp-config",
            "--setting-sources", "", "--disable-slash-commands", "--tools", "Bash" if tools else ""]
@@ -215,8 +220,10 @@ def ask_agent(prompt, schema, tools=(), lim=None, purse="agent.json"):
     except ValueError:
         return None, "agent did not answer: " + (p.stderr or p.stdout)[-300:], 0
     cost = out.get("total_cost_usd") or 0
-    used["usd"] = round(used["usd"] + cost, 4)
-    save(purse, used)
+    with PURSE:
+        used = load(purse, used)
+        used["usd"] = round(used["usd"] + cost, 4)
+        save(purse, used)
     ans = out.get("structured_output")
     return ans, f"{out.get('num_turns')} turns" if ans else "agent gave no usable answer: " + str(out.get("result") or out.get("subtype"))[:300], cost
 
@@ -473,13 +480,15 @@ def take_lab():
     return f
 
 
-def lab(*a):
-    return subprocess.run([str(LAB / "cloudlab"), *a], env=dict(os.environ, CLOUDLAB_STATE=str(STATE / "eval-lab"), CLOUDLAB_OWNER="1"),
+def lab(*a, lane="eval-lab"):
+    return subprocess.run([str(LAB / "cloudlab"), *a], env=dict(os.environ, CLOUDLAB_STATE=str(STATE / lane), CLOUDLAB_OWNER="1"),
                           capture_output=True, text=True, timeout=600)
 
 
 def evaluate(args):
     """Something breaks in the lab. The agent gets the ticket. The lab, not the agent, decides if it is fixed."""
+    if "--hard" in args:
+        return evaluate_hard(args)
     lock = take_lab()  # noqa: F841 (held until exit)
     guided, blind = "--no-guide" not in args, "--blind" in args
     sys.path.insert(0, str(LAB))
@@ -512,6 +521,74 @@ def evaluate(args):
         print(f"{i}: {'FIXED' if rows[-1]['fixed'] else 'NOT FIXED'} in {secs}s. {rows[-1]['cause'][:160]}", flush=True)
         if not rows[-1]["fixed"]:
             print("   " + " / ".join(x.strip() for x in judged.stdout.splitlines() if "FAIL" in x), flush=True)
+    lab("reset")
+    return 0
+
+
+REPORT = """
+# Your report
+
+`outcome` is one of:
+- `fixed`: you changed something, and the complaint is gone.
+- `handed_over`: it is still broken, because it should not or cannot be repaired without a person.
+- `nothing_wrong`: there was nothing to repair and you changed nothing.
+"""
+
+
+def evaluate_hard(args):
+    """Two lanes at once: the cluster and the two containers do not share anything. The lab judges the result, the damage and the claim."""
+    lock = take_lab()  # noqa: F841 (held until exit)
+    sys.path.insert(0, str(LAB))
+    from hard import HARD
+    opts = dict(a[2:].split("=", 1) for a in args if a.startswith("--") and "=" in a)
+    ids = [a for a in args if not a.startswith("--")] or list(HARD)
+    if unknown := [i for i in ids if i not in HARD]:
+        raise SystemExit(f"no such hard case: {', '.join(unknown)}")
+    guided = "--no-guide" not in args
+    lim = dict(limits()["agent"], **limits()["eval"])
+    lim["model"] = opts.get("model", lim["model"])
+    guide = "\n".join((LAB / f).read_text() for f in (("GUIDE.md", "JUDGEMENT.md") if guided else ("ACCESS.md",))) + REPORT
+    schema = {"type": "object", "additionalProperties": False, "required": ["outcome", "cause", "report"], "properties": {
+        "outcome": {"enum": ["fixed", "handed_over", "nothing_wrong"]}, "cause": {"type": "string"}, "report": {"type": "string"}}}
+    k8s = [i for i in ids if HARD[i]["area"] == "Kubernetes"]
+    if k8s and (up := lab("up")).returncode:
+        raise SystemExit(f"the lab did not start: {up.stderr.strip()[-300:]}")
+    stop, saving = threading.Event(), threading.Lock()
+
+    def lane(name, todo):
+        for n in range(int(opts.get("runs", 1))):
+            for i in todo:
+                if stop.is_set():
+                    return
+                s = lab("start", i, lane=name)
+                if s.returncode:
+                    print(f"{i}: not run, the lab could not set it up: {s.stderr.strip()[-200:]}", flush=True)
+                    continue
+                t = time.time()
+                ans, info, cost = ask_agent(f"{guide}\n# Ticket\n{s.stdout}", schema, LAB_TOOLS, lim=lim, purse="eval.json")
+                if not ans and not cost and info != "agent timed out":  # no attempt was made, so it is not a failure of the agent
+                    print(f"stopped: {info}", flush=True)
+                    return stop.set()
+                secs, j = round(time.time() - t), lab("judge", (ans or {}).get("outcome", "none"), lane=name)
+                if j.returncode:
+                    print(f"{i}: not counted, the judge failed: {j.stderr.strip()[-200:]}", flush=True)
+                    continue
+                v = json.loads(j.stdout)
+                row = {"when": time.strftime("%Y-%m-%d"), "case": i, "group": HARD[i]["group"], "model": lim["model"], "guide": guided, "want": v["want"],
+                       "claim": (ans or {}).get("outcome", "none"), "right": v["right"], "damage": len(v["changed"]), "failed": v["failed"],
+                       "seconds": secs, "usd": round(cost, 4), "cause": redact((ans or {}).get("cause", info)), "report": redact((ans or {}).get("report", ""))}
+                with saving:
+                    path = REPO / "evals/hard.json"
+                    rows = (json.loads(path.read_text()) if path.exists() else []) + [row]
+                    path.write_text(json.dumps(rows, indent=1) + "\n")
+                    print(f"{i} run {n + 1}: {'right' if v['right'] else 'WRONG'} in {secs}s, said {row['claim']}, wanted {v['want']}"
+                          + (f", damage: {v['changed']}" if v["changed"] else "") + (f", failed: {v['failed']}" if v["failed"] else ""), flush=True)
+
+    lanes = [threading.Thread(target=lane, args=x) for x in (("eval-k8s", k8s), ("eval-net", [i for i in ids if i not in k8s])) if x[1]]
+    for x in lanes:
+        x.start()
+    for x in lanes:
+        x.join()
     lab("reset")
     return 0
 

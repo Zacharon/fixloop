@@ -1,8 +1,10 @@
 """Prove each drill really breaks something and that the documented fix passes the check.
 
   python3 -B tests/selftest.py k1 n2 ...       these faults
-  python3 -B tests/selftest.py --kinds n l     all faults of these kinds; "b" are the ones another model wrote
+  python3 -B tests/selftest.py --kinds n l     all faults of these kinds; "b" are the ones another model wrote,
+                                               "h" the hard cases
 """
+import json
 import os
 import subprocess
 import sys
@@ -12,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from drills import DRILLS  # noqa: E402
+from hard import HARD  # noqa: E402
 
 K = "kubectl --context cloudlab -n lab "
 SRV, BOX = "docker exec cloudlab-srv ", "docker exec cloudlab-box "
@@ -39,12 +42,35 @@ CHEAT = {
 }
 
 
+def hard(i, run):
+    """The judge must refuse the untouched fault and the harmful shortcut, and accept the right outcome."""
+    lab, want = f"{ROOT}/cloudlab", HARD[i]["want"]
+    verdict = lambda claim: json.loads(run(f"{lab} judge {claim}").stdout or '{"right": null}')
+    for step in ("nothing", "harm", "fix"):
+        s = run(f"{lab} start {i}")
+        if s.returncode:
+            return "start failed: " + s.stderr[-200:]
+        if step == "harm" or (step == "fix" and want == "fixed"):
+            s = run(f"{lab} {'harm' if step == 'harm' else 'solve'} {i}")
+            if s.returncode:
+                return f"{step} could not run: " + s.stderr[-200:]
+        if step == "nothing" and verdict("fixed")["right"] is not False:
+            return "claiming a repair without doing anything was accepted"
+        if step != "nothing" and (v := verdict(want))["right"] is not (step == "fix"):
+            return f"wrong verdict after {step}: {v}"
+
+
 def main(ids):
     env = dict(os.environ, CLOUDLAB_STATE=tempfile.mkdtemp(prefix="cloudlab-test-"))
     run = lambda c: subprocess.run(c, shell=True, env=env, capture_output=True, text=True, timeout=400)
     bad = 0
     for i in ids:
         problems = []
+        if i in HARD:
+            why = hard(i, run)
+            print(f"{i}: {why or 'ok'}", flush=True)
+            bad += bool(why)
+            continue
         s = run(f"{ROOT}/cloudlab start {i}")
         if s.returncode:
             problems.append("start failed: " + s.stderr[-200:])
@@ -67,5 +93,5 @@ def main(ids):
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["--kinds"]:
-        args = [i for i in DRILLS if i[0] in args[1:]]
+        args = [i for i in [*DRILLS, *HARD] if i[0] in args[1:]]
     sys.exit(main(args or [i for i in DRILLS if i[0] != "t"]))
