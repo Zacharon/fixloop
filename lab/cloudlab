@@ -296,12 +296,26 @@ def start(i):
         sys.exit("Finish t1 first: its resources have to exist.")
     for step in drill.get("do", []):
         run_step(guard(step) if i[0] == "b" else step)
+    if kind(i) == "k":
+        wait_until_visible()
     d = load()
     rec = d["drills"].setdefault(i, {"attempts": 0, "hints": 0, "answer_seen": False, "solved": None})
     rec.update(attempts=rec["attempts"] + 1, started=time.time(), hints=0, checks=0, answer_seen=False)
     d["current"] = i
     save(d)
     ticket(i)
+
+
+def wait_until_visible(tries=15):
+    """Kubernetes applies service and policy changes a moment later. Do not hand out a ticket before a user would notice."""
+    for _ in range(tries):
+        try:
+            page = urllib.request.urlopen(URL + "/readyz", timeout=3).status == 200
+        except OSError:
+            page = False
+        if not page or k("exec", "deploy/client", "--", "wget", "-qO-", "-T", "3", "http://status/healthz", timeout=40).returncode:
+            return
+        time.sleep(1)
 
 
 def ticket(i):
