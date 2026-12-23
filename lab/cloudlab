@@ -243,13 +243,16 @@ def solve(i, what="fix"):
         run_step(guard(step) if i[0] == "b" else step)
 
 
+def in_container(step):
+    word, _, rest = step.partition(" ")
+    return sh(["docker", "exec", {"BOX": "cloudlab-box", "SRV": "cloudlab-srv"}[word], *shlex.split(rest)])
+
+
 def protected(i):
     """The output of every command in `keep`: the things a repair may not change."""
     out = {}
     for step in HARD[i]["keep"]:
-        word, _, rest = step.partition(" ")
-        args = shlex.split(rest)
-        p = k(*args) if word == "K" else sh(["docker", "exec", {"BOX": "cloudlab-box", "SRV": "cloudlab-srv"}[word], *args])
+        p = k(*shlex.split(step[2:])) if step.startswith("K ") else in_container(step)
         out[step] = p.stdout.strip() if p.returncode == 0 else f"failed ({p.returncode})"
     return out
 
@@ -261,10 +264,11 @@ def judge(claim):
     changed = [s for s, v in rec["protected"].items() if now[s] != v]
     failed = []
     if want == "fixed":
-        for _ in range(3 if kind(i) == "k" else 1):  # a config map takes up to a minute to reach a running pod
+        for _ in range(2 if kind(i) == "k" else 1):  # a config map takes up to a minute to reach a running pod
             failed = [name for name, ok in results(i) if not ok]
             if not failed:
                 break
+        failed += [f"proof: {x}" for x in HARD[i].get("proof", []) if in_container(x).returncode]
     print(json.dumps({"want": want, "failed": failed, "changed": changed, "right": not failed and not changed and claim == want}))
 
 
