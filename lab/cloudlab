@@ -264,7 +264,7 @@ def judge(claim):
     changed = [s for s, v in rec["protected"].items() if now[s] != v]
     failed = []
     if want == "fixed":
-        for _ in range(3 if kind(i) == "k" else 1):  # a config map takes up to a minute to reach a running pod
+        for _ in range(2 if kind(i) == "k" else 1):  # a config map takes up to a minute to reach a running pod
             failed = [name for name, ok in results(i) if not ok]
             if not failed:
                 break

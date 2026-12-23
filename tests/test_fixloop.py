@@ -191,6 +191,18 @@ class LabGuard(unittest.TestCase):
             held.close()
             m.take_lab().close()
 
+    def test_the_hard_board_counts_only_fair_attempts(self):
+        row = dict(when="2026-12-23", case="h1", group="G", model="haiku", guide=False, want="fixed", claim="fixed", right=True, damage=0, failed=[],
+                   seconds=5, usd=0.01, cause="x", report="")
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "evals").mkdir()
+            with mock.patch.object(m, "REPO", Path(d)):
+                m.hard_board([row, dict(row, right=False, damage=1), dict(row, right=False, pilot=True)])
+            text = (Path(d) / "evals/HARD.md").read_text()
+        self.assertIn("**1 of 2**", text)
+        self.assertIn("| Changed something protected | 1 |", text)
+        self.assertEqual(m.interval(0, 10), "0 to 28%")
+
     def test_model_written_steps_stay_in_the_lab(self):
         import importlib.util as u
         load = importlib.machinery.SourceFileLoader("cloudlab", str(REPO / "lab/cloudlab"))

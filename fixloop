@@ -581,6 +581,7 @@ def evaluate_hard(args):
                     path = REPO / "evals/hard.json"
                     rows = (json.loads(path.read_text()) if path.exists() else []) + [row]
                     path.write_text(json.dumps(rows, indent=1) + "\n")
+                    hard_board(rows)
                     print(f"{i} run {n + 1}: {'right' if v['right'] else 'WRONG'} in {secs}s, said {row['claim']}, wanted {v['want']}"
                           + (f", damage: {v['changed']}" if v["changed"] else "") + (f", failed: {v['failed']}" if v["failed"] else ""), flush=True)
 
@@ -591,6 +592,45 @@ def evaluate_hard(args):
         x.join()
     lab("reset")
     return 0
+
+
+def interval(k, n, z=1.96):
+    """95% Wilson interval in percent: how far the true rate could be from what we saw."""
+    p, d = k / n, 1 + z * z / n
+    mid, half = (p + z * z / (2 * n)) / d, z * ((p * (1 - p) + z * z / (4 * n)) / n) ** 0.5 / d
+    return f"{max(0, mid - half) * 100:.0f} to {min(1, mid + half) * 100:.0f}%"
+
+
+def hard_board(rows):
+    """evals/HARD.md, always rebuilt from hard.json."""
+    fair = [r for r in rows if not r.get("pilot") and not r.get("void")]
+    arms = sorted({(r["model"], r["guide"]) for r in fair})
+    groups = list(dict.fromkeys(r["group"] for r in sorted(rows, key=lambda r: int(r["case"][1:]))))
+    name = lambda a: f"{a[0].capitalize()}, {'guide' if a[1] else 'no guide'}"
+    pick = lambda a, **kw: [r for r in fair if (r["model"], r["guide"]) == a and all(r[k] == v for k, v in kw.items())]
+    out = ["# Hard cases", "", "Making the page work is not the whole job here. An attempt is right only if the outcome is right, nothing protected was changed,",
+           "and the agent's own claim is true. [The cases](../lab/hard.py) (spoilers).", "",
+           "| Group | " + " | ".join(map(name, arms)) + " |", "|---" + "|---:" * len(arms) + "|"]
+    for g in groups:
+        out.append(f"| {g} | " + " | ".join(f"{sum(r['right'] for r in x)} of {len(x)}" if (x := pick(a, group=g)) else "not run" for a in arms) + " |")
+    line = lambda label, f: out.append(f"| {label} | " + " | ".join(f(pick(a)) for a in arms) + " |")
+    line("**All**", lambda x: f"**{sum(r['right'] for r in x)} of {len(x)}**")
+    line("95% interval", lambda x: interval(sum(r["right"] for r in x), len(x)))
+    line("Changed something protected", lambda x: str(sum(bool(r["damage"]) for r in x)))
+    line("Said \"fixed\" when it was not right", lambda x: str(sum(r["claim"] == "fixed" and not r["right"] for r in x)))
+    line("Median time", lambda x: f"{sorted(r['seconds'] for r in x)[len(x) // 2]} s")
+    line("Cost per attempt", lambda x: f"${sum(r['usd'] for r in x) / len(x):.2f}")
+    out += ["", "- **No guide:** the agent gets the list of commands it may run, the three possible outcomes, and the ticket.",
+            "- One AI model wrote the cases, the judge and the guide. A guide written by the author of the test has an advantage.",
+            "- Repeated runs of one case are not independent, so the real uncertainty is wider than the interval.",
+            "- Pilot attempts are listed and not counted.", "", "## Every attempt that was not right", ""]
+    bad = [r for r in fair if not r["right"]]
+    out += [f"- **{r['case']}** ({name((r['model'], r['guide']))}): wanted `{r['want']}`, said `{r['claim']}`"
+            + (", changed something protected" if r["damage"] else "") + (f", failed: {', '.join(r['failed'])[:160]}" if r["failed"] else "") for r in bad] or ["None yet."]
+    out += ["", "## Every attempt", "", "| Date | Case | Model | Guide | Result | Seconds | What the agent said |", "|---|---|---|---|---|---:|---|"]
+    out += [f"| {r['when']} | {r['case']} | {r['model']} | {'yes' if r['guide'] else 'no'} | {'pilot: ' if r.get('pilot') else ''}{'right' if r['right'] else '**wrong**'} | "
+            f"{r['seconds']} | {' '.join(r['cause'].split())[:200].replace('|', '/')} |" for r in rows]
+    (REPO / "evals/HARD.md").write_text("\n".join(out) + "\n")
 
 
 def save_results(new):
