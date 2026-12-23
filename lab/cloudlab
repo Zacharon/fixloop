@@ -167,6 +167,10 @@ def apply():
         time.sleep(3)
     else:
         sys.exit(p.stderr)
+    for _ in range(90):  # k3s adds DNS a little after the node reports Ready
+        if sh(["kubectl", "--context", CTX, "-n", "kube-system", "get", "deploy/coredns"]).returncode == 0:
+            break
+        time.sleep(2)
     sh(["kubectl", "--context", CTX, "-n", "kube-system", "rollout", "status", "deploy/coredns", "--timeout=180s"], check=True, timeout=200)
     for d in ("status", "client"):
         k("rollout", "status", f"deploy/{d}", "--timeout=180s", check=True, timeout=200)
