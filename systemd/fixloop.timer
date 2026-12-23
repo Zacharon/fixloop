@@ -1,0 +1,8 @@
+[Unit]
+Description=Run fixloop every 10 minutes
+[Timer]
+OnStartupSec=10min
+OnUnitInactiveSec=10min
+AccuracySec=1min
+[Install]
+WantedBy=timers.target

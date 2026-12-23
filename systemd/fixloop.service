@@ -1,0 +1,10 @@
+[Unit]
+Description=fixloop: check the homelab and repair it
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B @ENGINE@ tick
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=15
+IOSchedulingClass=idle
+MemoryHigh=700M
+TimeoutStartSec=45min

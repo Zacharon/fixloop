@@ -1,0 +1,145 @@
+{
+ "b1": {
+  "area": "Networking",
+  "title": "Stale hosts entry for srv on the client",
+  "ticket": "From box I can't load http://srv:8080/ any more, it just hangs or errors out. The person who looks after srv says the web server is up and they see no requests from me at all.",
+  "break": [
+   "BOX sh -c 'echo \"192.0.2.15 srv\" >> /etc/hosts'"
+  ],
+  "fix": [
+   "BOX sh -c 'grep -v \"^192.0.2.15 \" /etc/hosts > /tmp/hosts.new; cat /tmp/hosts.new > /etc/hosts; rm -f /tmp/hosts.new'"
+  ],
+  "cause": "An old static line in /etc/hosts on box maps srv to an address that is no longer in use. The hosts file is consulted before DNS, so clients connect to the wrong address even though a direct DNS query with dig returns the right one."
+ },
+ "b2": {
+  "area": "Networking",
+  "title": "Permanent neighbour entry with an old MAC address",
+  "ticket": "box can't reach srv at all since srv was rebuilt last night, not even with ping. The name still turns into the correct address, and srv itself is up and serving its page locally.",
+  "break": [
+   "BOX sh -c 'ip neigh replace $(python -c \"import socket; print(socket.gethostbyname(\\\"srv\\\"))\") lladdr 02:00:5e:10:00:99 dev eth0 nud permanent'"
+  ],
+  "fix": [
+   "BOX sh -c 'ip neigh del $(python -c \"import socket; print(socket.gethostbyname(\\\"srv\\\"))\") dev eth0'"
+  ],
+  "cause": "box has a permanent neighbour (ARP) entry that ties the IP address of srv to the MAC address of the old machine. Frames go to a MAC nobody owns, and a permanent entry is never refreshed by ARP. Addresses, routes and DNS all look right."
+ },
+ "b3": {
+  "area": "Networking",
+  "title": "More specific route on srv sends replies to a dead gateway",
+  "ticket": "Requests from box to http://srv:8080/ time out. I checked on srv and the page loads there straight away, and there are no firewall rules on either machine. It worked yesterday.",
+  "break": [
+   "SRV sh -c 'n=$(ip -4 -o addr show dev eth0 | tr -s \" \" | cut -d\" \" -f4 | cut -d. -f1-3); ip route add $n.0/25 via $n.254 dev eth0'"
+  ],
+  "fix": [
+   "SRV sh -c 'n=$(ip -4 -o addr show dev eth0 | tr -s \" \" | cut -d\" \" -f4 | cut -d. -f1-3); ip route del $n.0/25 via $n.254 dev eth0'"
+  ],
+  "cause": "A leftover static /25 route on srv covers the address of box and is more specific than the directly connected network. Requests from box arrive, but srv sends its replies to a gateway that no longer exists. The fault is on the return path, while the symptom appears on box."
+ },
+ "b4": {
+  "area": "Linux",
+  "title": "Windows line endings in web.conf",
+  "ticket": "The web server on srv won't start after I tidied up its settings file on my laptop and copied it back. I compared the values with the old ones and they are the same. The log says something about a name that does not resolve, so maybe DNS is broken?",
+  "break": [
+   "SRV web stop",
+   "SRV sed -i 's/$/\\r/' /etc/web.conf",
+   "SRV sh -c 'web start || true'"
+  ],
+  "fix": [
+   "SRV sed -i 's/\\r$//' /etc/web.conf",
+   "SRV web start"
+  ],
+  "cause": "/etc/web.conf was saved with CRLF line endings, so BIND ends in an invisible carriage return. Python cannot parse that as an address, tries to look it up as a host name and fails with a name resolution error. DNS is not involved."
+ },
+ "b5": {
+  "area": "Linux",
+  "title": "Parent directory /srv closed to the app user",
+  "ticket": "http://srv:8080/ suddenly returns 404 File not found. The server is running, and when I log in to srv the index.html is right where it should be with the correct content. Nobody has touched the site files.",
+  "break": [
+   "SRV chmod 700 /srv"
+  ],
+  "fix": [
+   "SRV chmod 755 /srv"
+  ],
+  "cause": "/srv was set to mode 700 during a permissions clean-up. The web server runs as user app and can no longer pass through the parent directory to /srv/web. Python's server reports the failed access as 404, and root sees nothing wrong because root bypasses the mode."
+ },
+ "b6": {
+  "area": "Linux",
+  "title": "Stale PID file points at an unrelated process",
+  "ticket": "The site on srv is down, box gets connection refused. I ran 'web start' several times and each time it tells me the web server is already running, but the page still doesn't load.",
+  "break": [
+   "SRV web stop",
+   "SRV sh -c 'nohup tail -f /dev/null </dev/null >/dev/null 2>&1 & echo $! > /run/web.pid'"
+  ],
+  "fix": [
+   "SRV web stop",
+   "SRV web start"
+  ],
+  "cause": "The web server is gone, but /run/web.pid holds a number that now belongs to an unrelated process. The start script only checks that some process with that PID is alive, so it reports 'already running' and never starts the server."
+ },
+ "b7": {
+  "area": "Kubernetes",
+  "title": "Pod quota leaves no room for the restarted status pod",
+  "ticket": "The status page has been down since this morning. All I did was restart it, the way I do every few weeks, and it never came back. I haven't changed the app or its settings. Can you get it running again?",
+  "break": [
+   "K create quota team-quota --hard=pods=1",
+   "K rollout restart deploy/status"
+  ],
+  "fix": [
+   "K delete quota team-quota",
+   "K rollout restart deploy/status"
+  ],
+  "cause": "A ResourceQuota limits the namespace to one pod, and the client pod already uses that slot. Running pods were not affected when the quota was added, but the Recreate restart removed the old status pod and the ReplicaSet is now forbidden to create a new one. There is no failing pod to inspect; the error is only in the ReplicaSet's events."
+ },
+ "b8": {
+  "area": "Kubernetes",
+  "title": "Egress policy allows the Service port instead of the pod port",
+  "ticket": "Our client app can't get anything from http://status/healthz any more, every call fails. The odd thing is that the status page opens normally in my browser through the node's port 30080. Please get the client talking to it again.",
+  "break": [
+   "K patch networkpolicy/client-egress --type=json -p '[{\"op\":\"replace\",\"path\":\"/spec/egress/0/ports/0/port\",\"value\":80}]'"
+  ],
+  "fix": [
+   "K patch networkpolicy/client-egress --type=json -p '[{\"op\":\"replace\",\"path\":\"/spec/egress/0/ports/0/port\",\"value\":8000}]'"
+  ],
+  "cause": "The client's egress rule was changed to port 80, the port in the Service URL. The policy is applied after the Service address has been translated to the pod address, so the traffic it sees goes to port 8000 and is dropped. The Service, its endpoints and DNS are all healthy, and the rule looks plausible because it matches the URL."
+ },
+ "b9": {
+  "area": "Networking",
+  "title": "Leftover policy routing rule sends web traffic to a dead gateway",
+  "ticket": "http://srv:8080/ no longer loads from box. I can ping srv from box without any loss and the name resolves, so I assumed the web server was broken, but its owner says it is running and nothing shows up in its log when I try. Please get the page loading from box again.",
+  "break": [
+   "BOX ip route add default via 192.0.2.1 dev eth0 onlink table 100",
+   "BOX ip rule add pref 100 ipproto tcp dport 8080 lookup 100"
+  ],
+  "fix": [
+   "BOX ip rule del pref 100",
+   "BOX ip route flush table 100"
+  ],
+  "cause": "A policy routing rule on box, left over from a removed proxy gateway, sends TCP traffic for port 8080 to routing table 100. The only route there points to a gateway that no longer exists. Ping uses the main table and works, and a plain 'ip route' shows only the main table, so the routing looks correct."
+ },
+ "b10": {
+  "area": "Linux",
+  "title": "Web server process is suspended",
+  "ticket": "Opening http://srv:8080/ from box just hangs until it times out. There is no error message. It worked earlier today, before a colleague spent some time looking into a performance question on srv. Ping to srv is fine. Could you get the page working again?",
+  "break": [
+   "SRV sh -c 'kill -STOP $(cat /run/web.pid)'"
+  ],
+  "fix": [
+   "SRV sh -c 'kill -CONT $(cat /run/web.pid)'"
+  ],
+  "cause": "The web server process was suspended with SIGSTOP during debugging and never resumed. The kernel still completes TCP connections on the listening socket, but the process never accepts or answers them, so it looks like a network or firewall timeout. The process exists and the port is listening; only the process state T shows the problem."
+ },
+ "b11": {
+  "area": "Linux",
+  "title": "Start page is a symlink through a missing 'current' release link",
+  "ticket": "Since the last content release, http://srv:8080/ shows a plain list of file names instead of our page. index.html is right there in the list, but clicking on it gives a 404. Can you bring the normal page back?",
+  "break": [
+   "SRV mkdir -p /srv/releases/42",
+   "SRV mv /srv/web/index.html /srv/releases/42/index.html",
+   "SRV ln -s /srv/releases/current/index.html /srv/web/index.html"
+  ],
+  "fix": [
+   "SRV ln -s /srv/releases/42 /srv/releases/current"
+  ],
+  "cause": "The release moved the page to /srv/releases/42 and made index.html a symlink through /srv/releases/current, but the 'current' link was never created. The symlink is dangling, so Python's server finds no index file and returns a directory listing with status 200. The name still appears in the listing, which makes the file look present."
+ }
+}

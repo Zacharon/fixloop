@@ -1,0 +1,23 @@
+# How far fixloop may go. Safe to edit; takes effect on the next pass.
+loop:
+  wait_after_boot_minutes: 10   # let the desktop finish loading first
+  recheck_seconds: 20           # a check must fail twice before anything is touched
+  repairs_per_pass: 2
+  repairs_per_window: 2         # then it stops trying and leaves it to you
+  window_hours: 6
+  keep_runs: 60
+agent:
+  enabled: true
+  model: sonnet
+  calls_per_day: 6
+  usd_per_call: 0.40
+  seconds: 300
+eval:                           # only for "fixloop eval"
+  calls_per_day: 150
+  usd_per_call: 1.00
+  seconds: 420
+author:                         # only for "fixloop author"
+  model: opus
+  calls_per_day: 150
+  usd_per_call: 3.00
+  seconds: 900

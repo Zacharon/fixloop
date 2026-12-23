@@ -1,0 +1,117 @@
+# Everything the lab runs. `cloudlab reset` re-applies this file, so it is always the known-good state.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lab
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: status-targets
+  namespace: lab
+data:
+  targets.json: |
+    {"targets": [
+      {"name": "kubernetes-api", "type": "tcp", "address": "kubernetes.default.svc:443"},
+      {"name": "self", "type": "http", "address": "http://127.0.0.1:8000/healthz"}
+    ]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: status
+  namespace: lab
+spec:
+  replicas: 1
+  strategy: {type: Recreate}   # one small replica; a bad change is visible straight away
+  selector: {matchLabels: {app: status}}
+  template:
+    metadata:
+      labels: {app: status}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: status
+          image: homelab-status:1.0
+          imagePullPolicy: IfNotPresent
+          ports: [{name: http, containerPort: 8000}]
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          volumeMounts: [{name: config, mountPath: /config, readOnly: true}]
+      volumes:
+        - name: config
+          configMap: {name: status-targets}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: status
+  namespace: lab
+spec:
+  type: NodePort
+  selector: {app: status}
+  ports: [{name: http, port: 80, targetPort: http, nodePort: 30080}]
+---
+# A second pod that plays the part of another app calling the service.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: client
+  namespace: lab
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: client}}
+  template:
+    metadata:
+      labels: {app: client}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: client
+          image: homelab-status:1.0
+          imagePullPolicy: IfNotPresent
+          command: [sleep, infinity]
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {memory: 48Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+---
+# The client may talk to DNS and to the status app, and to nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: client-egress
+  namespace: lab
+spec:
+  podSelector: {matchLabels: {app: client}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{podSelector: {matchLabels: {app: status}}}]
+      ports: [{port: 8000, protocol: TCP}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]

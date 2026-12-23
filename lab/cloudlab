@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""cloudlab: a small Kubernetes, networking, Linux and Terraform lab that breaks on request. Off unless you start it.
+
+  cloudlab up | down | status      start or stop the Kubernetes cluster (nothing starts at boot)
+  cloudlab list                    all drills and which ones you have solved
+  cloudlab start ID                break something and show the ticket
+  cloudlab check                   test your fix           (current drill)
+  cloudlab hint | answer | ticket  help for the current drill
+  cloudlab shell [box|srv]         open a shell in a network/Linux drill container
+  cloudlab reset                   put everything back to the known-good state
+  cloudlab destroy                 remove the cluster and lab containers
+"""
+import fcntl
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+sys.dont_write_bytecode = True
+from drills import DRILLS  # noqa: E402
+
+STATE = Path(os.environ.get("CLOUDLAB_STATE", Path.home() / ".local/state/cloudlab")) / "progress.json"
+NODE, CTX = "cloudlab-k8s", "cloudlab"
+K3S = "rancher/k3s:v1.37.4-k3s1"
+URL = "http://127.0.0.1:8099"
+APP, BOXIMG, MOTOIMG = "homelab-status:1.0", "cloudlab-box:1.0", "cloudlab-aws:1.0"
+NET, SUBNET, SRV_IP = "cloudlab-net", "10.203.0.0/24", "10.203.0.10"
+LOCK = Path.home() / ".local/state/cloudlab.lock"
+K8S_NET, K8S_SUBNET, K8S_IP = "cloudlab-k8s-net", "10.204.0.0/24", "10.204.0.10"
+NEED_MB = 1400
+QUIET = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def sh(cmd, check=False, timeout=180, **kw):
+    try:
+        p = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:  # a stalled disk is "not yet", not a crash
+        p = subprocess.CompletedProcess(cmd, 124, "", f"no answer in {timeout}s")
+    if check and p.returncode:
+        sys.exit(f"failed: {shlex.join(map(str, cmd))}\n{p.stderr.strip() or p.stdout.strip()}")
+    return p
+
+
+def k(*args, ns="lab", **kw):
+    return sh(["kubectl", "--context", CTX, *(["-n", ns] if ns else []), *args], **kw)
+
+
+# ------------------------------------------------------------------ progress
+def load():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {"current": None, "drills": {}}
+
+
+def save(d):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(d, indent=2) + "\n")
+
+
+def current(d):
+    if not d["current"]:
+        sys.exit("No drill is open. Run `cloudlab list`, then `cloudlab start ID`.")
+    return d["current"], d["drills"][d["current"]]
+
+
+# ------------------------------------------------------------------ cluster
+def node_state():
+    return sh(["docker", "inspect", "-f", "{{.State.Status}}", NODE]).stdout.strip() or "absent"
+
+
+def mem_available():
+    return int(next(x for x in open("/proc/meminfo") if x.startswith("MemAvailable")).split()[1]) // 1024
+
+
+def have_image(tag):
+    return sh(["docker", "image", "inspect", tag]).returncode == 0
+
+
+def up():
+    state = node_state()
+    if state == "running":
+        wait_node()
+        apply()
+        return print(f"cluster is running  page: {URL}")
+    free = mem_available()
+    if free < NEED_MB:
+        sys.exit(f"Only {free} MB of memory is available and the cluster wants {NEED_MB}. Close something first.")
+    if not have_image(APP):
+        sh(["docker", "build", "-q", "-t", APP, str(ROOT / "app")], check=True, timeout=600)
+    t = time.time()
+    if state == "absent":
+        print("creating the cluster (first time only) ...")
+        # k3s needs --privileged to run its own containers. Limits and --restart=no are set from the start:
+        # it never starts at boot and never crowds out the desktop.
+        # The address is fixed: Kubernetes exits when its node comes back with another one, and Docker's default network
+        # hands addresses out in start order.
+        if sh(["docker", "network", "inspect", K8S_NET]).returncode:
+            sh(["docker", "network", "create", "--subnet", K8S_SUBNET, K8S_NET], check=True)
+        cmd = ["docker", "run", "-d", "--name", NODE, "--network", K8S_NET, "--ip", K8S_IP, "--hostname", "lab-node", "--privileged", "--restart=no",
+               "--memory=1536m", "--memory-swap=2g", "--cpus=2", "--cpu-shares=256", "--blkio-weight=50",
+               "--tmpfs", "/run", "--tmpfs", "/var/run", "-v", f"{NODE}-data:/var/lib/rancher/k3s",
+               "-p", "127.0.0.1:6550:6443", "-p", "127.0.0.1:8099:30080", K3S, "server", "--tls-san=127.0.0.1",
+               "--disable-helm-controller", "--disable-cloud-controller"]
+        cmd += [f"--disable={x}" for x in ("traefik", "servicelb", "metrics-server", "local-storage")]
+        sh(cmd, check=True, timeout=300)
+    else:
+        print("starting the cluster ...")
+        sh(["docker", "start", NODE], check=True, timeout=300)
+    wait_node()
+    if state == "absent":
+        load_app()
+    apply()
+    print(f"ready in {time.time() - t:.0f}s  page: {URL}  stop it with: cloudlab down")
+
+
+def wait_node(limit=420):
+    """Wait for the API and a Ready node, then add the "cloudlab" context to the normal kubectl config."""
+    end = time.time() + limit
+    while time.time() < end:
+        p = sh(["docker", "exec", NODE, "kubectl", "get", "nodes", "--no-headers"], timeout=60)
+        if " Ready" in p.stdout:
+            return merge_kubeconfig()
+        if node_state() != "running":
+            break
+        time.sleep(3)
+    sys.exit(f"the cluster did not become ready; see `docker logs --tail 50 {NODE}`")
+
+
+def merge_kubeconfig():
+    raw = sh(["docker", "exec", NODE, "cat", "/etc/rancher/k3s/k3s.yaml"], check=True).stdout
+    raw = raw.replace("https://127.0.0.1:6443", "https://127.0.0.1:6550").replace(": default", f": {CTX}")
+    cfg = Path.home() / ".kube/config"
+    cfg.parent.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cfg.parent) as d:  # private folder, same disk, so the swap is atomic
+        ours, merged = Path(d, "ours"), Path(d, "merged")
+        ours.touch(mode=0o600)
+        ours.write_text(raw)
+        env = dict(os.environ, KUBECONFIG=f"{ours}:{cfg}")
+        out = sh(["kubectl", "config", "view", "--flatten"], check=True, env=env).stdout
+        merged.touch(mode=0o600)
+        merged.write_text(out)
+        merged.replace(cfg)
+
+
+def load_app():
+    save_ = subprocess.Popen(["docker", "save", APP], stdout=subprocess.PIPE)
+    p = subprocess.run(["docker", "exec", "-i", NODE, "ctr", "-n", "k8s.io", "images", "import", "-"], stdin=save_.stdout,
+                       capture_output=True, text=True, timeout=300)
+    if p.returncode or save_.wait():
+        sys.exit(f"could not load the app image into the cluster: {p.stderr}")
+
+
+def apply():
+    for _ in range(20):  # the API answers a little before it accepts writes
+        p = k("apply", "-f", str(ROOT / "k8s/lab.yaml"), ns=None)
+        if p.returncode == 0:
+            break
+        time.sleep(3)
+    else:
+        sys.exit(p.stderr)
+    sh(["kubectl", "--context", CTX, "-n", "kube-system", "rollout", "status", "deploy/coredns", "--timeout=180s"], check=True, timeout=200)
+    for d in ("status", "client"):
+        k("rollout", "status", f"deploy/{d}", "--timeout=180s", check=True, timeout=200)
+
+
+def down():
+    if node_state() == "running":
+        sh(["docker", "stop", "-t", "20", NODE], check=True)
+    sh(["docker", "rm", "-f", "cloudlab-box", "cloudlab-srv", "cloudlab-aws"])
+    print("everything is off")
+
+
+def destroy():
+    sh(["docker", "rm", "-f", NODE, "cloudlab-box", "cloudlab-srv", "cloudlab-aws"])
+    sh(["docker", "network", "rm", NET, K8S_NET])
+    sh(["docker", "volume", "rm", f"{NODE}-data"])
+    for kind in ("context", "cluster", "user"):
+        sh(["kubectl", "config", f"delete-{kind}", CTX])
+    print("cluster and lab containers removed")
+
+
+def status():
+    print(f"cluster: {node_state()}   memory available: {mem_available()} MB")
+    names = [n for n in sh(["docker", "ps", "--format", "{{.Names}}"]).stdout.split() if n.startswith("cloudlab-")]
+    if names:
+        print(sh(["docker", "stats", "--no-stream", "--format", "  {{.Name}}  {{.MemUsage}}  CPU {{.CPUPerc}}", *names]).stdout.rstrip())
+    d = load()
+    print(f"open drill: {d['current'] or 'none'}")
+
+
+# ------------------------------------------------------------------ network and Linux containers
+def fresh_net():
+    if not have_image(BOXIMG):
+        print("building the network box (first time only) ...")
+        sh(["docker", "build", "-q", "-t", BOXIMG, str(ROOT / "net")], check=True, timeout=600)
+    if sh(["docker", "network", "inspect", NET]).returncode:
+        sh(["docker", "network", "create", "--internal", "--subnet", SUBNET, NET], check=True)
+    sh(["docker", "rm", "-f", "cloudlab-box", "cloudlab-srv"])
+    for name, ip in (("srv", SRV_IP), ("box", "10.203.0.20")):
+        sh(["docker", "run", "-d", "--init", "--name", f"cloudlab-{name}", "--hostname", name, "--network", NET, "--ip", ip,
+            "--network-alias", name, "--cap-add", "NET_ADMIN", "--cap-add", "SYS_PTRACE", "--memory", "96m", "--cpus", "0.5",
+            "--pids-limit", "64", "--restart=no", "--tmpfs", "/data:size=2m,mode=1777", BOXIMG], check=True)
+    sh(["docker", "exec", "cloudlab-srv", "sh", "-c",
+        "mkdir -p /srv/web /var/empty; echo 'lab web ok' > /srv/web/index.html; printf 'BIND=0.0.0.0\\nPORT=8080\\n' > /etc/web.conf; web start"], check=True)
+
+
+K_VERBS = {"patch", "set", "scale", "delete", "label", "annotate", "create", "rollout", "expose", "replace"}
+
+
+def guard(step):
+    """Steps written by a model may only touch the lab: no host shell, no files, no other cluster or namespace."""
+    word, _, rest = step.partition(" ")
+    args = shlex.split(rest)
+    if word not in ("K", "BOX", "SRV", "SRVD") or not args:
+        sys.exit(f"step not allowed: {step}")
+    banned = ("--namespace", "--all-namespaces", "--filename", "--kustomize", "--context", "--cluster", "--user", "--kubeconfig", "--server",
+              "--from-file", "--from-env-file", "--patch-file", "--as", "--token")
+    if word == "K" and (args[0] not in K_VERBS or any(a.split("=")[0] in banned or re.match(r"-[fnksA]", a) for a in args)):
+        sys.exit(f"step not allowed: {step}")
+    return step
+
+
+def solve(i):
+    """Apply a fault's own fix. Used to prove that a fault can be fixed."""
+    for step in DRILLS[i]["fix"]:
+        run_step(guard(step))
+
+
+def run_step(step):
+    word, _, rest = step.partition(" ")
+    if word == "WAIT":  # wait for a condition on srv, however slow the disk is
+        for _ in range(60):
+            if sh(["docker", "exec", "cloudlab-srv", *shlex.split(rest)]).returncode == 0:
+                return
+            time.sleep(0.5)
+        sys.exit(f"drill setup timed out waiting for: {rest}")
+    elif word == "MOTO":
+        start_moto()
+    elif word in ("K", "KA"):
+        k(*shlex.split(rest), ns="lab" if word == "K" else None, check=True)
+    else:
+        host = {"BOX": "cloudlab-box", "SRV": "cloudlab-srv", "SRVD": "cloudlab-srv"}[word]
+        detach = ["-d"] if word == "SRVD" else []
+        cmd = shlex.split(rest.replace("|| true", ""))
+        p = sh(["docker", "exec", *detach, host, *cmd])
+        if p.returncode and "|| true" not in rest:
+            sys.exit(f"drill setup failed at: {rest}\n{p.stderr}")
+
+
+def start_moto():
+    if not have_image(MOTOIMG):
+        print("building the AWS emulator image (first time only) ...")
+        sh(["docker", "build", "-q", "-t", MOTOIMG, str(ROOT / "aws")], check=True, timeout=600)
+    sh(["docker", "rm", "-f", "cloudlab-aws"])
+    sh(["docker", "run", "-d", "--name", "cloudlab-aws", "--restart=no", "--memory", "384m", "-p", "127.0.0.1:5566:5000", MOTOIMG], check=True)
+    for _ in range(60):
+        try:
+            urllib.request.urlopen("http://127.0.0.1:5566/moto-api/", timeout=2)
+            return
+        except OSError:
+            time.sleep(1)
+    sys.exit("the AWS emulator did not start; see `docker logs cloudlab-aws`")
+
+
+# ------------------------------------------------------------------ drills
+def kind(i):
+    """First letter for the built-in drills. Faults from another model (b1, b2, ...) go by their area."""
+    return {"Kubernetes": "k", "Networking": "n", "Linux": "l"}[DRILLS[i]["area"]] if i[0] == "b" else i[0]
+
+
+def need_cluster():
+    if node_state() != "running":
+        sys.exit("This drill needs the cluster. Run `cloudlab up` first.")
+
+
+def start(i):
+    if i not in DRILLS:
+        sys.exit(f"unknown drill {i}; see `cloudlab list`")
+    drill = DRILLS[i]
+    if kind(i) == "k" or i in ("t1", "t2"):
+        need_cluster()
+    if kind(i) == "k":
+        reset_k8s()
+    if kind(i) in "nl":
+        fresh_net()
+    if drill.get("needs") == "t1" and not check_t1()[0]:
+        sys.exit("Finish t1 first: its resources have to exist.")
+    for step in drill.get("do", []):
+        run_step(guard(step) if i[0] == "b" else step)
+    d = load()
+    rec = d["drills"].setdefault(i, {"attempts": 0, "hints": 0, "answer_seen": False, "solved": None})
+    rec.update(attempts=rec["attempts"] + 1, started=time.time(), hints=0, checks=0, answer_seen=False)
+    d["current"] = i
+    save(d)
+    ticket(i)
+
+
+def ticket(i):
+    d = DRILLS[i]
+    print(f"\n[{i}] {d['area']}, level {d['level']}: {d['title']}\n\n  \"{d['ticket']}\"\n")
+    if kind(i) == "k":
+        print(f"  Page: {URL}   Look around with: kubectl -n lab ...")
+    if kind(i) in "nl":
+        print("  Open a shell with: cloudlab shell box   or   cloudlab shell srv")
+    print("  Then: cloudlab check   (stuck? cloudlab hint)")
+
+
+def get_json(*args, ns="lab"):
+    p = k("get", *args, "-o", "json", ns=ns)
+    return json.loads(p.stdout) if p.returncode == 0 else None
+
+
+def check_k8s():
+    """The same end state for every Kubernetes drill, including the safety settings, so deleting them is not a fix."""
+    out = []
+    dep, svc, pol = get_json("deploy/status"), get_json("svc/status"), get_json("networkpolicy/client-egress")
+    if not (dep and svc and pol):
+        return [("deployment, service and network policy all exist", False)]
+    c = dep["spec"]["template"]["spec"]["containers"][0]
+    roll = k("rollout", "status", "deploy/status", "--timeout=40s", timeout=60).returncode == 0
+    out.append(("status app rolled out and ready", roll))
+    out.append(("readiness probe and memory limit still in place", bool(c.get("readinessProbe")) and bool(c.get("resources", {}).get("limits", {}).get("memory"))))
+    ok = False
+    for _ in range(5):
+        try:
+            ok = urllib.request.urlopen(URL + "/readyz", timeout=4).status == 200
+            break
+        except OSError:
+            time.sleep(2)
+    out.append((f"page answers at {URL}", ok))
+    inside = False
+    for _ in range(4):  # network policy changes take a moment to apply
+        if k("exec", "deploy/client", "--", "wget", "-qO-", "-T", "4", "http://status/healthz", timeout=40).returncode == 0:
+            inside = True
+            break
+        time.sleep(2)
+    out.append(("client pod reaches http://status by name", inside))
+    # k3s rejects blocked traffic (refused); other network plugins drop it (timeout). An HTTP reply means it got through.
+    blocked = k("exec", "deploy/client", "--", "wget", "-qO-", "-T", "3", "http://kubernetes.default.svc:443/", timeout=40)
+    out.append(("client is still blocked from everything else", any(x in blocked.stderr for x in ("Connection refused", "timed out"))))
+    return out
+
+
+def check_net(i):
+    curl = sh(["docker", "exec", "cloudlab-box", "curl", "-sS", "-m", "5", "http://srv:8080/"])
+    out = [("box can open http://srv:8080", "lab web ok" in curl.stdout)]
+    if i == "l1":
+        mode = sh(["docker", "exec", "cloudlab-srv", "stat", "-c", "%a", "/etc/web.conf"]).stdout.strip()
+        out.append(("web.conf is not writable by everyone", bool(mode) and not int(mode[-1]) & 2))
+    if i == "l2":
+        used = sh(["docker", "exec", "cloudlab-srv", "df", "-P", "/data"]).stdout.split()
+        out.append(("space on /data is free again", len(used) > 5 and int(used[-2].strip("%")) < 50))
+    if i in ("l1", "l2", "l3"):
+        ps = sh(["docker", "exec", "cloudlab-srv", "ps", "-eo", "user,args"]).stdout
+        out.append(("web runs as the app user, not root", any(x.startswith("app") and "http.server" in x for x in ps.splitlines())))
+    return out
+
+
+def tf(folder, *args, timeout=150):
+    return sh(["terraform", f"-chdir={ROOT / 'terraform' / folder}", *args], timeout=timeout)
+
+
+def check_t1():
+    q = get_json("resourcequota/team-a", ns="team-a")
+    if not q:
+        return False, [("quota team-a exists in the cluster", False)]
+    plan = tf("k8s-local", "plan", "-detailed-exitcode", "-input=false", "-lock=false")
+    res = [("quota team-a exists and allows 5 pods", q["spec"]["hard"].get("pods") == "5"), ("terraform plan shows no changes", plan.returncode == 0)]
+    return all(ok for _, ok in res), res
+
+
+def check_t3():
+    plan = tf("aws-local", "plan", "-detailed-exitcode", "-input=false", "-lock=false")
+    state = tf("aws-local", "state", "list").stdout
+    return [("bucket and public access block are in the state", "aws_s3_bucket_public_access_block" in state),
+            ("terraform plan shows no changes", plan.returncode == 0)]
+
+
+def results(i):
+    if kind(i) == "k":
+        need_cluster()
+        return check_k8s()
+    if kind(i) in "nl":
+        return check_net("l3" if i[0] == "b" else i)
+    if i in ("t1", "t2"):
+        need_cluster()
+        return check_t1()[1]
+    if i == "t3":
+        return check_t3()
+    sys.exit(f"no check for {i}")
+
+
+def check():
+    d = load()
+    i, rec = current(d)
+    res = results(i)
+    for name, ok in res:
+        print(("  ok    " if ok else "  FAIL  ") + name)
+    rec["checks"] = rec.get("checks", 0) + 1
+    good = all(ok for _, ok in res)
+    if good:
+        mins = (time.time() - rec["started"]) / 60
+        rec["solved"] = {"when": time.strftime("%Y-%m-%d"), "minutes": round(mins, 1), "hints": rec["hints"],
+                         "checks": rec["checks"], "answer_seen": rec["answer_seen"]}
+        print(f"\nSolved {i} in {mins:.0f} min with {rec['hints']} hints.")
+    else:
+        print("\nNot fixed yet.")
+    save(d)
+    return 0 if good else 1
+
+
+def hint():
+    d = load()
+    i, rec = current(d)
+    h = DRILLS[i]["hints"]
+    n = min(rec["hints"], len(h) - 1)
+    rec["hints"] = n + 1
+    save(d)
+    print(f"Hint {n + 1} of {len(h)}: {h[n]}")
+
+
+def answer():
+    d = load()
+    i, rec = current(d)
+    rec["answer_seen"] = True
+    save(d)
+    print(DRILLS[i]["answer"])
+
+
+def listing():
+    d = load()["drills"]
+    area = None
+    for i, x in DRILLS.items():
+        if x["area"] != area:
+            area = x["area"]
+            print(f"\n{area}")
+        s = d.get(i, {}).get("solved")
+        mark = "      " if not s else ("seen  " if s["answer_seen"] else "SOLVED")
+        print(f"  {i}  {mark}  {'*' * x['level']:<3}  {x['title']}")
+    own = sum(bool(v.get("solved")) and not v["solved"]["answer_seen"] for v in d.values())
+    print(f"\n{own} of {len(DRILLS)} solved without the answer")
+
+
+def reset_k8s():
+    # Everything goes, so nothing a drill added can leak into the next one.
+    k("delete", "deploy,svc,networkpolicy,resourcequota,limitrange,configmap,pod", "--all", "--ignore-not-found", "--wait=true", timeout=240)
+    apply()
+
+
+def reset():
+    if node_state() == "running":
+        reset_k8s()
+    sh(["docker", "rm", "-f", "cloudlab-box", "cloudlab-srv"])
+    d = load()
+    d["current"] = None
+    save(d)
+    print("back to the known-good state")
+
+
+def shell(host="box"):
+    if host not in ("box", "srv"):
+        sys.exit("choose box or srv")
+    os.execvp("docker", ["docker", "exec", "-it", f"cloudlab-{host}", "sh"])
+
+
+def own_lab(wait=150):
+    """One owner at a time. A test holds the lab until it ends, so nobody can switch it off underneath."""
+    if os.environ.get("CLOUDLAB_OWNER"):  # started by the owner
+        return None
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    f = open(LOCK, "w")
+    for _ in range(wait):
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            time.sleep(1)
+    sys.exit("the lab is in use by another job; try again when it is done")
+
+
+def main(a):
+    lock = own_lab() if a and a[0] in ("up", "down", "destroy", "start", "solve", "reset", "check") else None  # noqa: F841 (held until exit)
+    cmds = {"up": up, "down": down, "destroy": destroy, "status": status, "list": listing, "check": check, "hint": hint,
+            "answer": answer, "reset": reset}
+    if a and a[0] in cmds and len(a) == 1:
+        return cmds[a[0]]() or 0
+    if len(a) == 2 and a[0] == "start":
+        return start(a[1]) or 0
+    if len(a) == 2 and a[0] == "solve" and a[1] in DRILLS and a[1][0] == "b":
+        return solve(a[1]) or 0
+    if a and a[0] == "shell" and len(a) <= 2:
+        return shell(*a[1:])
+    if a == ["ticket"]:
+        return ticket(current(load())[0]) or 0
+    print(__doc__)
+    return 0 if not a or a[0] in ("help", "-h", "--help") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
