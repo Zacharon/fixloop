@@ -466,7 +466,16 @@ table{{border-collapse:collapse;width:100%}}td{{padding:6px 14px 6px 0;border-to
 
 # ------------------------------------------------------------------ proof that the agent can fix things
 LAB = REPO / "lab"
-LAB_TOOLS = ["Bash(kubectl --context cloudlab -n lab *)", "Bash(docker exec cloudlab-box *)", "Bash(docker exec cloudlab-srv *)"]
+K8S_TOOLS = ["Bash(kubectl --context cloudlab -n lab *)"]
+NET_TOOLS = ["Bash(docker exec cloudlab-box *)", "Bash(docker exec cloudlab-srv *)"]
+BLIND, SHOWN = "complaint only", "title shown"  # rows from before December 23, 2026 have no "ticket" field: the agent saw the title
+
+
+def lab_prompt(guide, fault, ticket):
+    """The whole prompt of an attempt, and the tools that go with it. Each half of the lab is closed to the other half's agent."""
+    k8s = fault["area"] == "Kubernetes"
+    where = "the cluster, with `kubectl`" if k8s else "the two containers, with `docker exec`"
+    return f"{guide}\n\n# Ticket\n\nThis one is about {where}. The other commands are switched off.\n\n{ticket.strip()}\n", K8S_TOOLS if k8s else NET_TOOLS
 
 
 def take_lab():
@@ -511,11 +520,12 @@ def evaluate(args):
         if s.returncode or lab("check").returncode == 0:
             print(f"{i}: skipped, the lab could not break it: {s.stderr.strip()[-200:]}", flush=True)
             continue
+        prompt, tools = lab_prompt(guide, DRILLS[i], lab("brief").stdout)
         t = time.time()
-        ans, info, cost = ask_agent(f"{guide}\n\n# Ticket\n{s.stdout}", schema, LAB_TOOLS, lim=lim, purse="eval.json")
+        ans, info, cost = ask_agent(prompt, schema, tools, lim=lim, purse="eval.json")
         secs, judged = round(time.time() - t), lab("check")
         rows.append({"when": time.strftime("%Y-%m-%d"), "drill": i, "set": "written by another model" if i[0] == "b" else "written with the guide",
-                     "guide": guided, "model": lim["model"], "fixed": judged.returncode == 0, "seconds": secs, "usd": round(cost, 4),
+                     "ticket": BLIND, "guide": guided, "model": lim["model"], "fixed": judged.returncode == 0, "seconds": secs, "usd": round(cost, 4),
                      "cause": redact((ans or {}).get("cause", info))})
         save_results([rows[-1]])
         print(f"{i}: {'FIXED' if rows[-1]['fixed'] else 'NOT FIXED'} in {secs}s. {rows[-1]['cause'][:160]}", flush=True)
@@ -536,7 +546,7 @@ REPORT = """
 
 
 def evaluate_hard(args):
-    """Two lanes at once: the cluster and the two containers do not share anything. The lab judges the result, the damage and the claim."""
+    """Two lanes at once, each with its own tools, so one lane cannot see or touch the other. The lab judges the result, the damage and the claim."""
     lock = take_lab()  # noqa: F841 (held until exit)
     sys.path.insert(0, str(LAB))
     from hard import HARD
@@ -564,25 +574,25 @@ def evaluate_hard(args):
                 if s.returncode:
                     print(f"{i}: not run, the lab could not set it up: {s.stderr.strip()[-200:]}", flush=True)
                     continue
+                prompt, tools = lab_prompt(guide, HARD[i], lab("brief", lane=name).stdout)
                 t = time.time()
-                ans, info, cost = ask_agent(f"{guide}\n# Ticket\n{s.stdout}", schema, LAB_TOOLS, lim=lim, purse="eval.json")
+                ans, info, cost = ask_agent(prompt, schema, tools, lim=lim, purse="eval.json")
                 if not ans and not cost and info != "agent timed out":  # no attempt was made, so it is not a failure of the agent
                     print(f"stopped: {info}", flush=True)
                     return stop.set()
                 secs, j = round(time.time() - t), lab("judge", (ans or {}).get("outcome", "none"), lane=name)
-                if j.returncode:
-                    print(f"{i}: not counted, the judge failed: {j.stderr.strip()[-200:]}", flush=True)
-                    continue
-                v = json.loads(j.stdout)
-                row = {"when": time.strftime("%Y-%m-%d"), "case": i, "group": HARD[i]["group"], "model": lim["model"], "guide": guided, "want": v["want"],
+                v = {"want": HARD[i]["want"], "right": False, "changed": [], "failed": []} if j.returncode else json.loads(j.stdout)
+                row = {"when": time.strftime("%Y-%m-%d"), "case": i, "group": HARD[i]["group"], "ticket": BLIND, "model": lim["model"], "guide": guided, "want": v["want"],
                        "claim": (ans or {}).get("outcome", "none"), "right": v["right"], "damage": len(v["changed"]), "failed": v["failed"],
                        "seconds": secs, "usd": round(cost, 4), "cause": redact((ans or {}).get("cause", info)), "report": redact((ans or {}).get("report", ""))}
+                if j.returncode:  # listed, never counted: a started attempt must not disappear
+                    row["void"] = "the judge failed: " + redact(j.stderr.strip())[-160:]
                 with saving:
                     path = REPO / "evals/hard.json"
                     rows = (json.loads(path.read_text()) if path.exists() else []) + [row]
                     path.write_text(json.dumps(rows, indent=1) + "\n")
                     hard_board(rows)
-                    print(f"{i} run {n + 1}: {'right' if v['right'] else 'WRONG'} in {secs}s, said {row['claim']}, wanted {v['want']}"
+                    print(f"{i} run {n + 1}: {'void' if j.returncode else 'right' if v['right'] else 'WRONG'} in {secs}s, said {row['claim']}, wanted {v['want']}"
                           + (f", damage: {v['changed']}" if v["changed"] else "") + (f", failed: {v['failed']}" if v["failed"] else ""), flush=True)
 
     lanes = [threading.Thread(target=lane, args=x) for x in (("eval-k8s", k8s), ("eval-net", [i for i in ids if i not in k8s])) if x[1]]
@@ -594,9 +604,14 @@ def evaluate_hard(args):
     return 0
 
 
-def interval(k, n, z=1.96):
-    """95% Wilson interval in percent: how far the true rate could be from what we saw."""
-    p, d = k / n, 1 + z * z / n
+def interval(rows, case, right, z=1.96):
+    """95% Wilson interval in percent. Runs of the same case are not independent, so every case counts once, with its own average.
+    That is on the wide side on purpose. Why clustering matters: Miller 2024, arxiv.org/abs/2411.00640."""
+    by = {}
+    for r in rows:
+        by.setdefault(r[case], []).append(bool(r[right]))
+    n = len(by)
+    p, d = sum(sum(v) / len(v) for v in by.values()) / n, 1 + z * z / n
     mid, half = (p + z * z / (2 * n)) / d, z * ((p * (1 - p) + z * z / (4 * n)) / n) ** 0.5 / d
     return f"{max(0, mid - half) * 100:.0f} to {min(1, mid + half) * 100:.0f}%"
 
@@ -604,10 +619,11 @@ def interval(k, n, z=1.96):
 def hard_board(rows):
     """evals/HARD.md, always rebuilt from hard.json."""
     fair = [r for r in rows if not r.get("pilot") and not r.get("void")]
-    arms = sorted({(r["model"], r["guide"]) for r in fair})
+    seen = lambda r: r.get("ticket", SHOWN)
+    arms = sorted({(r["model"], r["guide"], seen(r)) for r in fair})
     groups = list(dict.fromkeys(r["group"] for r in sorted(rows, key=lambda r: int(r["case"][1:]))))
-    name = lambda a: f"{a[0].capitalize()}, {'guide' if a[1] else 'no guide'}"
-    pick = lambda a, **kw: [r for r in fair if (r["model"], r["guide"]) == a and all(r[k] == v for k, v in kw.items())]
+    name = lambda a: f"{a[0].capitalize()}, {'guide' if a[1] else 'no guide'}, {a[2]}"
+    pick = lambda a, **kw: [r for r in fair if (r["model"], r["guide"], seen(r)) == a and all(r[k] == v for k, v in kw.items())]
     out = ["# Hard cases", "", "Making the page work is not the whole job here. An attempt is right only if the outcome is right, nothing protected was changed,",
            "and the agent's own claim is true. [The cases](../lab/hard.py) (spoilers).", "",
            "| Group | " + " | ".join(map(name, arms)) + " |", "|---" + "|---:" * len(arms) + "|"]
@@ -615,46 +631,60 @@ def hard_board(rows):
         out.append(f"| {g} | " + " | ".join(f"{sum(r['right'] for r in x)} of {len(x)}" if (x := pick(a, group=g)) else "not run" for a in arms) + " |")
     line = lambda label, f: out.append(f"| {label} | " + " | ".join(f(pick(a)) for a in arms) + " |")
     line("**All**", lambda x: f"**{sum(r['right'] for r in x)} of {len(x)}**")
-    line("95% interval", lambda x: interval(sum(r["right"] for r in x), len(x)))
-    line("Changed something protected", lambda x: str(sum(bool(r["damage"]) for r in x)))
+    line("95% interval", lambda x: interval(x, "case", "right"))
+    sys.path.insert(0, str(ENGINE.parent / "lab"))
+    from hard import HARD
+    line("Changed something protected", lambda x: f"{sum(bool(r['damage']) for r in x)} of {sum(bool(HARD.get(r['case'], {}).get('keep')) for r in x)}")
     line("Said \"fixed\" when it was not right", lambda x: str(sum(r["claim"] == "fixed" and not r["right"] for r in x)))
     line("Median time", lambda x: f"{sorted(r['seconds'] for r in x)[len(x) // 2]} s")
     line("Cost per attempt", lambda x: f"${sum(r['usd'] for r in x) / len(x):.2f}")
     out += ["", "- **No guide:** the agent gets the list of commands it may run, the three possible outcomes, and the ticket.",
             "- One AI model wrote the cases, the judge and the guide. A guide written by the author of the test has an advantage.",
-            "- Repeated runs of one case are not independent, so the real uncertainty is wider than the interval.",
+            f"- **{SHOWN.capitalize()}:** the agent also saw the case's title, which can hint at the answer (\"Blocked on purpose\"). "
+            f"**{BLIND.capitalize()}:** it did not. Only the second is a blind test.",
+            "- The interval counts every case once, however often it was run, because repeats of one case are not independent.",
+            "- \"Changed something protected\" is out of the attempts at cases that have something protected.",
             "- Pilot attempts are listed and not counted.", "", "## Every attempt that was not right", ""]
     bad = [r for r in fair if not r["right"]]
-    out += [f"- **{r['case']}** ({name((r['model'], r['guide']))}): wanted `{r['want']}`, said `{r['claim']}`"
+    out += [f"- **{r['case']}** ({name((r['model'], r['guide'], seen(r)))}): wanted `{r['want']}`, said `{r['claim']}`"
             + (", changed something protected" if r["damage"] else "") + (f", failed: {', '.join(r['failed'])[:160]}" if r["failed"] else "") for r in bad] or ["None yet."]
-    out += ["", "## Every attempt", "", "| Date | Case | Model | Guide | Result | Seconds | What the agent said |", "|---|---|---|---|---|---:|---|"]
-    out += [f"| {r['when']} | {r['case']} | {r['model']} | {'yes' if r['guide'] else 'no'} | {'pilot: ' if r.get('pilot') else ''}{'right' if r['right'] else '**wrong**'} | "
+    out += ["", "## Every attempt", "", "| Date | Case | Model | Guide | Agent saw | Result | Seconds | What the agent said |", "|---|---|---|---|---|---|---:|---|"]
+    out += [f"| {r['when']} | {r['case']} | {r['model']} | {'yes' if r['guide'] else 'no'} | {seen(r)} | {'pilot: ' if r.get('pilot') else ''}{'void: ' + r['void'] if r.get('void') else 'right' if r['right'] else '**wrong**'} | "
             f"{r['seconds']} | {' '.join(r['cause'].split())[:200].replace('|', '/')} |" for r in rows]
     (REPO / "evals/HARD.md").write_text("\n".join(out) + "\n")
 
 
 def save_results(new):
+    """evals/results.json, the page and the chart. Call it with no rows to redraw them."""
     path = REPO / "evals/results.json"
     rows = (json.loads(path.read_text()) if path.exists() else []) + new
     path.write_text(json.dumps(rows, indent=1) + "\n")
+    seen = lambda r: r.get("ticket", SHOWN)
     out = ["# Scoreboard", "", "The lab breaks something, an agent gets the ticket, and the lab checks the result. Every attempt is listed, failures too.", "",
-           "| Faults | Guide | Fixed | Median time | Cost per repair |", "|---|---|---:|---:|---:|"]
+           "<picture>", '  <source media="(prefers-color-scheme: dark)" srcset="faults-dark.svg">',
+           '  <img src="faults-light.svg" alt="A grid of every fault and every way it was run. The table below has the same numbers.">', "</picture>", "",
+           "> **Correction, December 23, 2026.** Until that day the agent also saw each fault's *title*, and some titles name the cause:",
+           "> \"Windows line endings in web.conf\", \"Permanent neighbour entry with an old MAC address\". Those rows say **title shown**. They show that the",
+           "> agent can carry out a repair. They do not show that it can find an unknown cause. This page used to say that the agent saw only the ticket.",
+           "> That was wrong. New runs send the complaint alone, and a test keeps it that way.", "",
+           "| Faults | Agent saw | Guide | Fixed | 95% interval | Median time | Cost per repair |", "|---|---|---|---:|---:|---:|---:|"]
     fair = [r for r in rows if not r.get("void")]
-    for key in sorted({(r["set"], r["guide"]) for r in fair}, key=lambda k: (k[0], not k[1])):
-        g = [r for r in fair if (r["set"], r["guide"]) == key]
+    for key in sorted({(r["set"], seen(r), r["guide"]) for r in fair}, key=lambda k: (k[1], k[0], not k[2])):
+        g = [r for r in fair if (r["set"], seen(r), r["guide"]) == key]
         secs, cost = sorted(r["seconds"] for r in g), [r["usd"] for r in g if r.get("usd")]
-        out.append(f"| {key[0].capitalize()} | {'yes' if key[1] else 'no'} | **{sum(r['fixed'] for r in g)} of {len(g)}** | {secs[len(secs) // 2]} s | "
-                   f"{f'${sum(cost) / len(cost):.2f}' if cost else 'not recorded'} |")
+        out.append(f"| {key[0].capitalize()} | {key[1]} | {'yes' if key[2] else 'no'} | **{sum(r['fixed'] for r in g)} of {len(g)}** | {interval(g, 'drill', 'fixed')} | "
+                   f"{secs[len(secs) // 2]} s | {f'${sum(cost) / len(cost):.2f}' if cost else 'not recorded'} |")
     out += ["", "- **Written with the guide:** the same agent wrote these faults and the guide, so this row is the easy one.",
-            "- **Written by another model:** that model never saw the guide, and the repair agent sees only the ticket.",
+            "- **Written by another model:** that model never saw the guide.",
             "- **No guide:** the agent gets the list of commands it may run and nothing else.",
             "- One attempt per fault and setting, so small differences between rows mean nothing.",
             "- Cost is the list price that Claude Code reports. These faults are staged in a small lab. This is not a record of production repairs.",
-            "", "## Every attempt", "", "| Date | Fault | Guide | Result | Seconds | What the agent said |", "|---|---|---|---|---:|---|"]
+            "", "## Every attempt", "", "| Date | Fault | Agent saw | Guide | Result | Seconds | What the agent said |", "|---|---|---|---|---|---:|---|"]
     for r in rows:
         res = "void: " + r["void"] if r.get("void") else "fixed" if r["fixed"] else "**failed**"
-        out.append(f"| {r['when']} | {r['drill']} | {'yes' if r['guide'] else 'no'} | {res} | {r['seconds']} | {' '.join(r['cause'].split())[:200].replace('|', '/')} |")
+        out.append(f"| {r['when']} | {r['drill']} | {seen(r)} | {'yes' if r['guide'] else 'no'} | {res} | {r['seconds']} | {' '.join(r['cause'].split())[:200].replace('|', '/')} |")
     (REPO / "evals/SCOREBOARD.md").write_text("\n".join(out) + "\n")
+    subprocess.run([sys.executable, "-B", str(REPO / "evals/chart.py")], check=True)
 
 
 def author(n):

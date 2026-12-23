@@ -20,27 +20,27 @@ flowchart LR
 
 ## Does the agent really fix things?
 
-`fixloop eval` breaks a small Kubernetes and network lab, hands an agent the ticket, and lets the lab judge the result. On December 22, 2026, with
-Claude Sonnet:
+`fixloop eval` breaks a small Kubernetes and network lab, hands an agent the ticket, and lets the lab judge the result.
 
-| Faults | With the guide | Without it |
-|---|---:|---:|
-| 11 written by a different model that never saw the guide | 11 fixed | 11 fixed |
-| 13 written together with the guide | 13 fixed | 12 fixed |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="evals/faults-dark.svg">
+  <img src="evals/faults-light.svg" alt="Grid of 24 faults. With the title shown, the agent fixed 24 of 24 with the guide and 23 of 24 without it. With the complaint only, nothing has been run yet.">
+</picture>
 
-Median repair time was 15 to 38 seconds, at about 5 cents each. [Every attempt, including the failure](evals/SCOREBOARD.md).
+> **Correction, December 23, 2026.** These results are not a blind test. Until that day the agent also saw each fault's title, and some titles name the
+> cause, such as "Windows line endings in web.conf". This page used to present those faults as ones the agent worked out by itself. New runs send the
+> complaint alone, and a test keeps it that way. The blind rows stay empty until they have been run.
 
-**What this shows.** The agent handles single, well-separated faults in a small lab very well, including misleading ones such as an old MAC address or
-an invisible Windows line ending.
+**What this shows.** Told roughly what is wrong, the agent finds the right place, makes the repair and gets past the lab's own check. Median repair
+time was 15 to 38 seconds, at about 5 cents each, with Claude Sonnet. [Every attempt, including the failure](evals/SCOREBOARD.md).
 
 **What it does not show.**
 
-- That the guide helps. One fault of difference in 13 is not evidence. These faults are too easy to tell.
+- That the agent can find an unknown cause. That is what the blind rows are for.
+- That the guide helps. One fault of difference in 13 is not evidence.
 - That it works on real systems. The lab is small, has one fault at a time, and one attempt was made per fault and setting.
 - That the agent always checks its work. The one failure: it freed a full disk, and left the web server switched off. That is why the engine, not the
   agent, decides whether something is fixed.
-
-Next: two faults at once, a noisy system, and repeated runs.
 
 ## One skill, one file
 
