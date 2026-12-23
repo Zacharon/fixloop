@@ -6,6 +6,7 @@
   cloudlab start ID                break something and show the ticket
   cloudlab check                   test your fix           (current drill)
   cloudlab hint | answer | ticket  help for the current drill
+  cloudlab brief                   the complaint alone, as an agent under test gets it
   cloudlab shell [box|srv]         open a shell in a network/Linux drill container
   cloudlab reset                   put everything back to the known-good state
   cloudlab destroy                 remove the cluster and lab containers
@@ -367,6 +368,12 @@ def ticket(i):
     print("  Then: cloudlab check   (stuck? cloudlab hint)")
 
 
+def brief(i):
+    """What an agent under test may see: the complaint and nothing else. The number, the area, the level and above all the
+    title stay out, because a title such as "Windows line endings in web.conf" is the answer."""
+    print(f'"{DRILLS[i]["ticket"]}"' + (f"\n\nPage: {URL}" if kind(i) == "k" else ""))
+
+
 def get_json(*args, ns="lab"):
     p = k("get", *args, "-o", "json", ns=ns)
     return json.loads(p.stdout) if p.returncode == 0 else None
@@ -556,8 +563,8 @@ def main(a):
         return judge(a[1]) or 0
     if a and a[0] == "shell" and len(a) <= 2:
         return shell(*a[1:])
-    if a == ["ticket"]:
-        return ticket(current(load())[0]) or 0
+    if a in (["ticket"], ["brief"]):
+        return {"ticket": ticket, "brief": brief}[a[0]](current(load())[0]) or 0
     print(__doc__)
     return 0 if not a or a[0] in ("help", "-h", "--help") else 2
 

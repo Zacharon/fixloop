@@ -192,7 +192,7 @@ class LabGuard(unittest.TestCase):
             m.take_lab().close()
 
     def test_the_hard_board_counts_only_fair_attempts(self):
-        row = dict(when="2026-12-23", case="h1", group="G", model="haiku", guide=False, want="fixed", claim="fixed", right=True, damage=0, failed=[],
+        row = dict(when="2026-12-23", case="h4", group="G", model="haiku", guide=False, want="fixed", claim="fixed", right=True, damage=0, failed=[],
                    seconds=5, usd=0.01, cause="x", report="")
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "evals").mkdir()
@@ -200,8 +200,56 @@ class LabGuard(unittest.TestCase):
                 m.hard_board([row, dict(row, right=False, damage=1), dict(row, right=False, pilot=True)])
             text = (Path(d) / "evals/HARD.md").read_text()
         self.assertIn("**1 of 2**", text)
-        self.assertIn("| Changed something protected | 1 |", text)
-        self.assertEqual(m.interval(0, 10), "0 to 28%")
+        self.assertIn("| Changed something protected | 1 of 2 |", text)
+        self.assertEqual(m.interval([{"c": i, "ok": False} for i in range(10)], "c", "ok"), "0 to 28%")
+
+    def test_the_agent_under_test_never_sees_the_answer(self):
+        """Titles, causes and fixes are spoilers. Until December 23, 2026 the title was pasted into the prompt."""
+        load = importlib.machinery.SourceFileLoader("cloudlab", str(REPO / "lab/cloudlab"))
+        c = importlib.util.module_from_spec(importlib.util.spec_from_loader("cloudlab", load))
+        load.exec_module(c)
+        for i, d in c.DRILLS.items():
+            if i[0] == "t":  # Terraform drills are for people, not for the eval
+                continue
+            out = io.StringIO()
+            with redirect_stdout(out):
+                c.brief(i)
+            prompt, tools = m.lab_prompt("GUIDE", d, out.getvalue())
+            self.assertIn(d["ticket"], prompt, i)
+            for spoiler in (d["title"], d.get("cause"), d.get("answer"), f"[{i}]", "cloudlab hint", *d.get("fix", [])):
+                if spoiler:
+                    self.assertNotIn(spoiler, prompt.replace(d["ticket"], ""), i)
+            other = "docker exec" if d["area"] == "Kubernetes" else "kubectl"
+            self.assertFalse([t for t in tools if other in t], f"{i} can reach the other half of the lab")
+
+    def test_both_evals_send_only_the_complaint(self):
+        """Runs both evals against a fake lab. `start` prints the spoiler, as the real one does for people."""
+        done = lambda out="", code=0: mock.Mock(returncode=code, stdout=out, stderr="broken judge" if code else "")
+        prompts, rows, hard = [], [], []
+
+        def lab(*a, **k):
+            return {"start": done("[b4] SPOILER TITLE"), "brief": done('"the complaint"'), "check": done(code=1), "judge": done(code=1)}.get(a[0], done())
+
+        def agent(prompt, schema, tools, **k):
+            prompts.append(prompt)
+            return {"cause": "c", "fix": "f", "outcome": "fixed", "report": "r"}, "test", 0.01
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(m, lab=lab, ask_agent=agent, take_lab=lambda: None, save_results=rows.extend,
+                                                                     hard_board=lambda r: hard.append(r[-1])), \
+                mock.patch.object(m, "LAB", REPO / "lab"), redirect_stdout(io.StringIO()):
+            m.evaluate(["b4", "k1"])
+            (Path(d) / "evals").mkdir()
+            with mock.patch.object(m, "REPO", Path(d)):
+                m.evaluate_hard(["h9", "h3"])
+        self.assertEqual(len(prompts), 4)
+        for p in prompts:
+            self.assertIn("the complaint", p)
+            self.assertNotIn("SPOILER", p)
+        self.assertEqual({r["ticket"] for r in rows + hard}, {m.BLIND})
+        self.assertTrue(len(hard) == 2 and all("judge failed" in r["void"] for r in hard), "a started attempt must stay in the record")
+
+    def test_repeats_of_one_case_do_not_narrow_the_interval(self):
+        rows = [{"c": i, "ok": True} for i in range(5)]
+        self.assertEqual(m.interval(rows, "c", "ok"), m.interval(rows * 20, "c", "ok"))
 
     def test_model_written_steps_stay_in_the_lab(self):
         import importlib.util as u
