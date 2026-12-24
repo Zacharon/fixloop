@@ -24,23 +24,25 @@ flowchart LR
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="evals/faults-dark.svg">
-  <img src="evals/faults-light.svg" alt="Grid of 24 faults. With the title shown, the agent fixed 24 of 24 with the guide and 23 of 24 without it. With the complaint only, nothing has been run yet.">
+  <img src="evals/faults-light.svg" alt="Grid of 24 faults. With the complaint only, the agent fixed 24 of 24 with the guide; without the guide has not been run. With the title shown, it fixed 24 of 24 with the guide and 23 of 24 without it.">
 </picture>
 
-> **Correction, December 23, 2026.** These results are not a blind test. Until that day the agent also saw each fault's title, and some titles name the
-> cause, such as "Windows line endings in web.conf". This page used to present those faults as ones the agent worked out by itself. New runs send the
-> complaint alone, and a test keeps it that way. The blind rows stay empty until they have been run.
-
-**What this shows.** Told roughly what is wrong, the agent finds the right place, makes the repair and gets past the lab's own check. Median repair
-time was 15 to 38 seconds, at about 5 cents each, with Claude Sonnet. [Every attempt, including the failure](evals/SCOREBOARD.md).
+**What this shows.** Given only the user's complaint and a one-page guide, the agent found and repaired all 24 faults. Another model wrote 11 of them
+without seeing the guide. Median repair time was 43 seconds, at about 5 cents each, with Claude Sonnet.
+[Every attempt, including the one failure in the older runs](evals/SCOREBOARD.md).
 
 **What it does not show.**
 
-- That the agent can find an unknown cause. That is what the blind rows are for.
-- That the guide helps. One fault of difference in 13 is not evidence.
+- That it never fails. 24 of 24 is one attempt per fault; for the 11 written by another model, the 95% interval still reaches down to 74%.
+- That it needs no help. The guide names some healthy values, such as the app's port, its good image and its config map, and Kubernetes keeps a copy of
+  the last applied settings. In at least four repairs the agent used that copy. The complaint-only row without the guide has not been run.
 - That it works on real systems. The lab is small, has one fault at a time, and one attempt was made per fault and setting.
 - That the agent always checks its work. The one failure: it freed a full disk, and left the web server switched off. That is why the engine, not the
   agent, decides whether something is fixed.
+
+> **Correction, December 23, 2026.** Until that day the agent also saw each fault's title, and some titles name the cause, such as "Windows line endings
+> in web.conf". This page used to present those runs as a blind test, and they were not. They are the "title shown" rows. The "complaint only" row was
+> run after the fix, and a test keeps titles out of the prompt.
 
 ## One skill, one file
 
