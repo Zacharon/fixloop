@@ -644,7 +644,8 @@ def hard_board(rows):
             f"**{BLIND.capitalize()}:** it did not. Only the second is a blind test.",
             "- The interval counts every case once, however often it was run, because repeats of one case are not independent.",
             "- \"Changed something protected\" is out of the attempts at cases that have something protected.",
-            "- Pilot attempts are listed and not counted.", "", "## Every attempt that was not right", ""]
+            "- Pilot attempts are listed and not counted. A void attempt is one where the lab or the laptop failed, not the agent; it is listed with the reason.",
+            "- Some title-shown runs were stopped early when that mistake was found, so those columns cover fewer attempts.", "", "## Every attempt that was not right", ""]
     bad = [r for r in fair if not r["right"]]
     out += [f"- **{r['case']}** ({name((r['model'], r['guide'], seen(r)))}): wanted `{r['want']}`, said `{r['claim']}`"
             + (", changed something protected" if r["damage"] else "") + (f", failed: {', '.join(r['failed'])[:160]}" if r["failed"] else "") for r in bad] or ["None yet."]
