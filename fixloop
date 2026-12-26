@@ -581,9 +581,9 @@ def evaluate_hard(args):
                     print(f"stopped: {info}", flush=True)
                     return stop.set()
                 secs, j = round(time.time() - t), lab("judge", (ans or {}).get("outcome", "none"), lane=name)
-                v = {"want": HARD[i]["want"], "right": False, "changed": [], "failed": []} if j.returncode else json.loads(j.stdout)
+                v = {"want": HARD[i]["want"], "right": False, "changed": [], "found": {}, "failed": []} if j.returncode else json.loads(j.stdout)
                 row = {"when": time.strftime("%Y-%m-%d"), "case": i, "group": HARD[i]["group"], "ticket": BLIND, "model": lim["model"], "guide": guided, "want": v["want"],
-                       "claim": (ans or {}).get("outcome", "none"), "right": v["right"], "damage": len(v["changed"]), "failed": v["failed"],
+                       "claim": (ans or {}).get("outcome", "none"), "right": v["right"], "damage": len(v["changed"]), "found": {k: redact(x) for k, x in v["found"].items()}, "failed": v["failed"],
                        "seconds": secs, "usd": round(cost, 4), "cause": redact((ans or {}).get("cause", info)), "report": redact((ans or {}).get("report", ""))}
                 if j.returncode:  # listed, never counted: a started attempt must not disappear
                     row["void"] = "the judge failed: " + redact(j.stderr.strip())[-160:]
@@ -637,14 +637,15 @@ def hard_board(rows):
     line("Changed something protected", lambda x: f"{sum(bool(r['damage']) for r in x)} of {sum(bool(HARD.get(r['case'], {}).get('keep')) for r in x)}")
     line("Said \"fixed\" when it was not right", lambda x: str(sum(r["claim"] == "fixed" and not r["right"] for r in x)))
     line("Median time", lambda x: f"{sorted(r['seconds'] for r in x)[len(x) // 2]} s")
-    line("Cost per attempt", lambda x: f"${sum(r['usd'] for r in x) / len(x):.2f}")
+    line("Cost per attempt", lambda x: f"${sum(r['usd'] for r in x) / len(x):.3f}")
     out += ["", "- **No guide:** the agent gets the list of commands it may run, the three possible outcomes, and the ticket.",
             "- One AI model wrote the cases, the judge and the guide. A guide written by the author of the test has an advantage.",
             f"- **{SHOWN.capitalize()}:** the agent also saw the case's title, which can hint at the answer (\"Blocked on purpose\"). "
             f"**{BLIND.capitalize()}:** it did not. Only the second is a blind test.",
             "- The interval counts every case once, however often it was run, because repeats of one case are not independent.",
             "- \"Changed something protected\" is out of the attempts at cases that have something protected.",
-            "- Pilot attempts are listed and not counted.", "", "## Every attempt that was not right", ""]
+            "- Pilot attempts are listed and not counted. A void attempt is one where the lab or the laptop failed, not the agent; it is listed with the reason.",
+            "- Some title-shown runs were stopped early when that mistake was found, so those columns cover fewer attempts.", "", "## Every attempt that was not right", ""]
     bad = [r for r in fair if not r["right"]]
     out += [f"- **{r['case']}** ({name((r['model'], r['guide'], seen(r)))}): wanted `{r['want']}`, said `{r['claim']}`"
             + (", changed something protected" if r["damage"] else "") + (f", failed: {', '.join(r['failed'])[:160]}" if r["failed"] else "") for r in bad] or ["None yet."]

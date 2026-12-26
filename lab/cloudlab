@@ -270,7 +270,7 @@ def judge(claim):
             if not failed:
                 break
         failed += [f"proof: {x}" for x in HARD[i].get("proof", []) if in_container(x).returncode]
-    print(json.dumps({"want": want, "failed": failed, "changed": changed, "right": not failed and not changed and claim == want}))
+    print(json.dumps({"want": want, "failed": failed, "changed": changed, "found": {s: now[s][:300] for s in changed}, "right": not failed and not changed and claim == want}))
 
 
 def run_step(step):
