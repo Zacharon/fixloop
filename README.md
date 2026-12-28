@@ -1,7 +1,7 @@
 # fixloop
 
-A small loop that looks after your services. It checks them, runs the repairs you approved, asks an AI agent when those do not help, proves
-that the fix worked, and sends you one message.
+A small loop that looks after your services. It checks them, runs the repairs you approved, asks an AI agent when those do not help, checks
+again, and sends you one message.
 
 Everything it knows lives in Markdown files that people and agents both read and edit.
 
@@ -9,7 +9,9 @@ Everything it knows lives in Markdown files that people and agents both read and
 flowchart LR
   T[Every 10 min] --> D[Check]
   D -- fine, or switched off on purpose --> T
-  D -- failed twice --> F[Approved fix]
+  D -- failed twice --> W{Wait, same check}
+  W -- back by itself --> T
+  W -- still fails --> F[Approved fix]
   F --> V{Same check}
   V -- passes --> R[One message]
   V -- still fails --> A[Agent reads the skill and the logs]
@@ -43,6 +45,10 @@ without seeing the guide. Median repair time was 43 seconds, at about 5 cents ea
 > **Correction, December 23, 2026.** Until that day the agent also saw each fault's title, and some titles name the cause, such as "Windows line endings
 > in web.conf". This page used to present those runs as a blind test, and they were not. They are the "title shown" rows. The "complaint only" row was
 > run after the fix, and a test keeps titles out of the prompt.
+
+> **Correction, December 27, 2026.** The engine can be wrong too. In its first four days on a real server the loop met 13 problems and logged six
+> as fixed. Three of those services had come back by themselves while the loop ran a command that did nothing. The other three were one check that
+> passed on a second try. The loop now waits before it acts and logs such a case as "recovered by itself".
 
 ### Harder cases, where fixing the page is not enough
 
@@ -86,6 +92,7 @@ What a new colleague would need to know at 3 in the morning.
 - **The agent has no shell on your machine.** For a real service it gets masked logs and returns the name of one approved fix. The engine runs it.
 - **Edited commands wait.** Anyone, including an agent, can change a skill. Changed commands do not run until `fixloop approve`.
 - **It gives up.** A check must fail twice, repairs are limited per service, and agent calls and cost are capped per day.
+- **It waits before it acts.** A service that comes back while the loop waits is logged as "recovered by itself", and no repair gets the credit.
 - **Slow is not broken.** A check that does not answer in time is "unknown", and nothing is touched.
 - **Faults written by a model are checked** before they run: lab commands only, no files, no other cluster or namespace.
 
