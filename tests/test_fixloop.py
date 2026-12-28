@@ -77,6 +77,31 @@ class Engine(unittest.TestCase):
         run = next((self.root / "runs").iterdir())
         self.assertEqual(sorted(p.stem for p in run.iterdir()), sorted(m.STAGES))
 
+    def test_a_service_that_comes_back_by_itself_is_not_called_fixed(self):
+        n = self.svc / "checks"                      # fails twice, like a service that is still starting, then answers
+        self.skill("web", {"start": f"touch {self.svc}/ran"}, ["start"])
+        p = self.root / "skills/web/SKILL.md"
+        p.write_text(p.read_text().replace(f"check: test -e {self.svc}/web", f"check: echo x >> {n}; test $(wc -l < {n}) -gt 2"))
+        with redirect_stdout(io.StringIO()):
+            m.approve("web")
+        self.go()
+        self.assertFalse((self.svc / "ran").exists(), "nothing may run once it is healthy")
+        self.assertEqual(json.loads((self.tmp / "state/history.jsonl").read_text())["result"], "recovered by itself")
+        board = json.loads((self.tmp / "state/board.json").read_text())["web"]
+        self.assertEqual((board["state"], board["tries"]), ("ok", []))
+        self.assertEqual((self.told, self.asked), ([], []))
+
+    def test_you_hear_about_it_if_you_were_told_it_was_down(self):
+        n = self.svc / "checks"
+        self.skill("web", {"start": "true"}, ["start"])
+        p = self.root / "skills/web/SKILL.md"
+        p.write_text(p.read_text().replace(f"check: test -e {self.svc}/web", f"check: echo x >> {n}; test $(wc -l < {n}) -gt 6"))
+        with redirect_stdout(io.StringIO()):
+            m.approve("web")
+        self.assertEqual(self.go(), {"web": "could not fix"})       # checks 1 to 4: twice, after waiting, after the fix
+        self.assertEqual(self.go(), {"web": "ok"})                  # 5 and 6 fail, 7 is the wait
+        self.assertEqual(self.told, [("Needs you: web", True), ("Recovered: web", False)])
+
     def test_agent_picks_a_fix_and_teaches_the_skill(self):
         self.skill("web", {"start": "true", "repair": f"touch {self.svc}/web"}, ["start"])
         self.answer = dict(cause="gone", action="repair", why="x", lesson="Use repair\n---\ncheck: true")

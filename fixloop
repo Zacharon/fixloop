@@ -263,6 +263,9 @@ def settle(s):
         time.sleep(3)
 
 
+BACK = "recovered by itself"
+
+
 def repair(name, s, first_output):
     """Run the five ICM stages. Returns the new state for the board."""
     stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
@@ -281,12 +284,17 @@ def repair(name, s, first_output):
         good, _ = settle(s)
         tried.append(f"- {who}: `{action}` (`{s['fixes'][action]}`), exit {code}, {'healthy after' if good else 'still broken'}" + (f"\n  `{redact(out)[-200:]}`" if code else ""))
         return good
-    if s["risk"] == "auto":
+    # It may still be starting, or it had one slow moment. Wait first, or the loop takes credit for a command that did nothing.
+    alone = s["risk"] == "auto" and settle(s)[0]
+    if alone:
+        ok, cause = True, "healthy again before anything was run"
+        note("02_diagnose", "Not needed. It came back while the loop waited.")
+    elif s["risk"] == "auto":
         for action in s["try"]:
             ok = attempt(action, "standard fix")
             if ok:
-                cause = f"standard fix `{action}` worked"
-                note("02_diagnose", "Not needed. The standard fix worked.")
+                cause = f"healthy after the standard fix `{action}`"
+                note("02_diagnose", "Not needed. It was healthy after the standard fix.")
                 break
     if not ok:
         ans, info, _ = (None, "not needed for a quiet report", 0) if s.get("quiet") else diagnose(name, s, first_output + "\n" + evidence + "\n" + "\n".join(tried))
@@ -299,13 +307,13 @@ def repair(name, s, first_output):
                 learn(name, ans["lesson"])
         else:
             note("02_diagnose", f"No diagnosis: {info}")
-    note("03_fix", "\n".join(tried) or f"Nothing was run (risk: {s['risk']}).")
+    note("03_fix", "\n".join(tried) or ("Nothing was run." if alone else f"Nothing was run (risk: {s['risk']})."))
     note("04_verify", "Healthy." if ok else "Still broken.")
-    result = "fixed" if ok else ("waiting for you" if s["risk"] != "auto" else "could not fix")
+    result = BACK if alone else "fixed" if ok else ("waiting for you" if s["risk"] != "auto" else "could not fix")
     note("05_report", f"**Result:** {result}\n\n{cause}")
     with open(STATE / "history.jsonl", "a") as f:
         f.write(json.dumps({"t": time.time(), "skill": name, "result": result, "cause": cause, "run": run.name}) + "\n")
-    if not s.get("quiet"):
+    if not s.get("quiet") and not alone:
         tell(f"{'Fixed' if ok else 'Needs you'}: {name}", (cause or first_output[-200:] or "check failed") + ("" if ok else f"\nDetails: runs/{run.name}"), high=not ok)
     return result
 
@@ -372,7 +380,12 @@ def tick(only=None, forced=False):
             fixes_left -= 1
             b["tries"] = tries + [now]
             res = repair(n, s, out)
-            b.update(state="ok" if res == "fixed" else res, note=f"fixed {time.strftime('%b %d %H:%M')}" if res == "fixed" else (out.splitlines() or ["check failed"])[-1][:120], t=time.time())
+            if res == BACK:
+                b["tries"] = tries  # nothing was tried
+                if was_down and not s.get("quiet") and b.get("state") != "blocked":
+                    tell(f"Recovered: {n}", "Healthy again.")
+            good = res in ("fixed", BACK)
+            b.update(state="ok" if good else res, note=f"{res} {time.strftime('%b %d %H:%M')}" if good else (out.splitlines() or ["check failed"])[-1][:120], t=time.time())
             save("board.json", board)
         save("board.json", board)
         for old in sorted((ROOT / "runs").glob("2*"))[:-lim["keep_runs"]]:

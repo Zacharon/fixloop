@@ -10,7 +10,9 @@ type: pipeline
 flowchart LR
   T[Every 10 min] --> D[01 detect]
   D -- healthy or parked --> T
-  D -- failed twice --> F1[03 standard fix]
+  D -- failed twice --> W[03 wait first]
+  W -- back by itself --> R
+  W -- still broken --> F1[03 standard fix]
   F1 --> V[04 verify]
   V -- healthy --> R[05 report]
   V -- still broken --> A[02 agent diagnoses]
